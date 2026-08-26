@@ -58,12 +58,20 @@ _FONT_TAG_RE = re.compile(r'\{font=([^}]+?\.(?:ttf|otf|ttc))\}', re.I)
 def font_missing_glyphs(font_bytes: bytes, lang: str) -> Optional[List[str]]:
     """Return the required glyphs the font does NOT cover for `lang` (empty list =
     fully covers). None if coverage can't be determined (no fontTools / bad font) —
-    caller treats None as "don't touch" (never break a working patch on a guess)."""
+    caller treats None as "don't touch" (never break a working patch on a guess).
+
+    A glyph counts as covered only if it (a) has a cmap entry AND (b) actually draws
+    something. Some commercial display fonts map an accented codepoint to a glyph
+    name (e.g. "ucircumflex") but leave it EMPTY — the font "has" é/è/à but û/ê/ç/ô
+    are blank at render time. cmap-only checking calls that font sufficient; players
+    see the accent vanish. Found on a real game (BeingADIK: Audrey-Bold.otf covers
+    acute/grave accents but ships empty circumflex/dieresis/cedilla glyphs)."""
     required = REQUIRED_GLYPHS.get((lang or "").lower())
     if not required:
         return []                                  # unknown lang → nothing to require
     try:
         from fontTools.ttLib import TTFont, TTCollection
+        from fontTools.pens.recordingPen import DecomposingRecordingPen
         from io import BytesIO
         buf = BytesIO(font_bytes)
         try:
@@ -72,9 +80,24 @@ def font_missing_glyphs(font_bytes: bytes, lang: str) -> Optional[List[str]]:
             buf.seek(0)
             face = TTCollection(buf, lazy=True).fonts[0]   # .ttc collection
         cmap = face.getBestCmap()
+        glyph_set = face.getGlyphSet()
     except Exception:
         return None                                # fontTools missing / unreadable
-    return [c for c in required if ord(c) not in cmap]
+
+    def _is_empty(glyph_name: str) -> bool:
+        try:
+            pen = DecomposingRecordingPen(glyph_set)
+            glyph_set[glyph_name].draw(pen)
+            return not pen.value                    # no draw commands -> blank glyph
+        except Exception:
+            return False                            # can't tell -> trust the cmap entry
+
+    missing = []
+    for c in required:
+        glyph_name = cmap.get(ord(c))
+        if glyph_name is None or _is_empty(glyph_name):
+            missing.append(c)
+    return missing
 
 
 def font_covers(font_bytes: bytes, lang: str) -> bool:
@@ -83,9 +106,18 @@ def font_covers(font_bytes: bytes, lang: str) -> bool:
 
 
 def collect_declared_fonts(scripts_text: str) -> List[str]:
-    """Font filenames the game declares for on-screen text (gui.*_font + inline),
+    """Font paths the game declares for on-screen text (gui.*_font + inline),
     resolving `gui.button_text_font = gui.interface_text_font` aliases. Order-preserved,
-    de-duplicated. These are the fonts whose coverage we must guarantee."""
+    de-duplicated. These are the fonts whose coverage we must guarantee.
+
+    Returned AS DECLARED (e.g. "fonts/Audrey-Bold.otf"), NOT stripped to a bare
+    filename: Ren'Py's own font lookup keys config.font_replacement_map on the
+    EXACT string the game passed in (renpy/text/font.py get_font(): `t = (fn,
+    bold, italics)`, `fn` unchanged from the style/gui declaration) — a redirect
+    keyed on the basename alone silently never matches when the game declares its
+    font with a directory prefix (the common case), and the original insufficient
+    font keeps rendering. Measured on a real game (BeingADIK): the "fonts/"-prefixed
+    redirect never fired until this was fixed."""
     var_to_file: Dict[str, str] = {}
     for m in _GUI_FONT_RE.finditer(scripts_text):
         var_to_file[m.group(1).lower()] = m.group(2)
@@ -100,9 +132,9 @@ def collect_declared_fonts(scripts_text: str) -> List[str]:
     for f in (list(var_to_file.values())
               + _INLINE_FONT_RE.findall(scripts_text)
               + _FONT_TAG_RE.findall(scripts_text)):     # {font=x.ttf} inline tags
-        base = f.split("/")[-1]
-        if base not in fonts:
-            fonts.append(base)
+        f = f.replace("\\", "/")
+        if f not in fonts:
+            fonts.append(f)
     return fonts
 
 
@@ -142,6 +174,101 @@ def choose_replacement(
         if font_covers(game_fonts[name], lang):
             return name, game_fonts[name]
     return None
+
+
+def _x_height_ratio(font_bytes: bytes) -> Optional[float]:
+    """x-height (of 'x', falling back to 'o'/'n'/'e') relative to unitsPerEm.
+    This is what actually determines how BIG a font looks at a given point
+    size — two fonts declared at the identical `text_size` can render very
+    differently because their x-height-to-em ratio differs. None if
+    undeterminable (missing glyph, unreadable font)."""
+    try:
+        from fontTools.ttLib import TTFont, TTCollection
+        from fontTools.pens.boundsPen import BoundsPen
+        from io import BytesIO
+        buf = BytesIO(font_bytes)
+        try:
+            face = TTFont(buf, fontNumber=0, lazy=True)
+        except Exception:
+            buf.seek(0)
+            face = TTCollection(buf, lazy=True).fonts[0]
+        upm = face["head"].unitsPerEm
+        cmap = face.getBestCmap()
+        glyph_set = face.getGlyphSet()
+        for ch in "xoney":
+            gname = cmap.get(ord(ch))
+            if not gname:
+                continue
+            pen = BoundsPen(glyph_set)
+            glyph_set[gname].draw(pen)
+            if pen.bounds is None:
+                continue
+            height = pen.bounds[3] - pen.bounds[1]
+            if height > 0:
+                return height / upm
+    except Exception:
+        pass
+    return None
+
+
+# How much LONGER translated prose tends to run than English for the same
+# meaning (software-localization industry figures; the long-text/paragraph
+# end of the commonly-cited ranges — dialogue is prose, not a short UI
+# label, which expands more). The GOAL here is NOT to make the replacement
+# font match the original's glyph size 1:1 — it's to make the TRANSLATED
+# TEXT, which needs MORE CHARACTERS to say the same thing, still fit the box
+# the original English was sized for. >1.0 means "render smaller to
+# compensate for more characters"; applied ON TOP of the x-height match, not
+# instead of it. CJK deliberately omitted (no entry = no extra adjustment):
+# those scripts usually run SHORTER than English, the opposite direction,
+# and this project has no measured data on Noto Sans CJK's own metrics to
+# extend the same reasoning safely — leave it to the x-height match alone.
+TEXT_EXPANSION_FACTOR: Dict[str, float] = {
+    "fr": 1.15, "de": 1.20, "es": 1.15, "it": 1.10, "pt": 1.15, "ru": 1.10,
+}
+
+
+def scale_replacement_to_match(original_bytes: bytes, replacement_bytes: bytes,
+                               lang: Optional[str] = None) -> bytes:
+    """Rescale the replacement font's unitsPerEm so it renders at a size that
+    (a) is visually comparable to the font it's replacing, at the SAME
+    declared point size, and (b) leaves enough extra room for `lang`'s
+    typical text expansion (see TEXT_EXPANSION_FACTOR) — matching glyph size
+    alone still overflows the box once the translation runs 15-20% longer, a
+    regression an earlier version of this tool hit for real. Returns the
+    replacement bytes UNCHANGED if either font's x-height can't be measured —
+    never guess on a size adjustment; an unscaled-but-legible patch beats a
+    broken one.
+
+    NOTE: this sets `head.unitsPerEm` directly WITHOUT rescaling glyf/hmtx —
+    that is the point. `fontTools.ttLib.scaleUpem.scale_upem` looks like the
+    obvious tool for this but does the OPPOSITE of what's needed: it exists to
+    convert a font to a different unit grid while preserving its rendered
+    size (proportionally rescaling outlines and metrics together), so a font
+    put through it looks IDENTICAL at any point size — verified empirically,
+    not just from the docstring. Every font-unit-based measurement (glyph
+    coordinates, advance widths) is a FRACTION of unitsPerEm; changing only
+    the denominator is what actually shrinks or grows the rendered result."""
+    orig_ratio = _x_height_ratio(original_bytes)
+    repl_ratio = _x_height_ratio(replacement_bytes)
+    if not orig_ratio or not repl_ratio:
+        return replacement_bytes
+    expansion = TEXT_EXPANSION_FACTOR.get((lang or "").lower(), 1.0)
+    try:
+        from fontTools.ttLib import TTFont
+        from io import BytesIO
+        font = TTFont(BytesIO(replacement_bytes), fontNumber=0)
+        current_upm = font["head"].unitsPerEm
+        new_upm = round(current_upm * (repl_ratio / orig_ratio) * expansion)
+        new_upm = max(64, min(new_upm, 16384))      # OpenType's valid unitsPerEm range
+        if new_upm == current_upm:
+            return replacement_bytes
+        font["head"].unitsPerEm = new_upm
+        out = BytesIO()
+        font.save(out)
+        return out.getvalue()
+    except Exception:
+        return replacement_bytes                    # best-effort; never break the patch
 
 
 def gather_game_fonts(game_dir: Path) -> Dict[str, bytes]:
@@ -193,6 +320,63 @@ def _scripts_text(*dirs) -> str:
     return "\n".join(parts)
 
 
+def _archive_rel(fn: str) -> str:
+    s = fn.replace("\\", "/")
+    if s.startswith("game/"):
+        s = s[5:]
+    elif s.startswith("/game/"):
+        s = s[6:]
+    return s.lstrip("/")
+
+
+def _archive_only_scripts_text(game_dir: Path) -> str:
+    """Text of every archived .rpy/.rpyc that has NO loose counterpart on disk.
+
+    `define gui.*_font = "..."` (the actual font used for say_dialogue/say_label)
+    normally lives in a game's gui.rpy — but some distributions ship gui.rpy ONLY
+    inside an .rpa, with every OTHER script duplicated loose (see the loose+archive
+    duplicate-id gotcha in core.engine). A loose-file-only text scan never sees that
+    declaration, so the real dialogue font is never even considered for coverage —
+    found on a real game (BeingADIK): the font that actually needed replacing was
+    invisible to font detection for this reason alone. Decompiling every archived
+    script back to text is cheap (~18ms/file measured) — do it for the ones a loose
+    scan can't already reach."""
+    game_dir = Path(game_dir)
+    if not game_dir.is_dir():
+        return ""
+    loose_seen = {p.relative_to(game_dir).as_posix()
+                  for p in game_dir.rglob("*.rpy") if not p.name.startswith("._")}
+    parts: List[str] = []
+    for rpa in game_dir.rglob("*.rpa"):
+        if rpa.name.startswith("._"):
+            continue
+        try:
+            from core.rpa_extractor import RPAExtractor
+            with RPAExtractor(rpa) as ar:
+                for fn in ar.list_files():
+                    if not fn.lower().endswith((".rpy", ".rpyc")):
+                        continue
+                    is_compiled = fn.lower().endswith(".rpyc")
+                    rel = _archive_rel(fn[:-1] if is_compiled else fn)
+                    if rel in loose_seen:
+                        continue                    # already covered by the loose scan
+                    raw = ar.read_file(fn)
+                    if is_compiled:
+                        try:
+                            from core.renpy_ast.loader import load_ast, decompile_to_text
+                            parts.append(decompile_to_text(load_ast(raw)))
+                        except Exception:
+                            pass                     # unreadable AST -> skip, non-fatal
+                    else:
+                        try:
+                            parts.append(raw.decode("utf-8", errors="ignore"))
+                        except Exception:
+                            pass
+        except Exception:
+            pass                                     # unreadable archive -> skip, non-fatal
+    return "\n".join(parts)
+
+
 def apply_font_fix(game_dir: Path, output_dir: Path, tgt_lang: str, *,
                    decompiled_dir: Optional[Path] = None,
                    bundled_dir: Optional[Path] = None,
@@ -204,14 +388,19 @@ def apply_font_fix(game_dir: Path, output_dir: Path, tgt_lang: str, *,
     lang = (tgt_lang or "").lower()
     if lang not in REQUIRED_GLYPHS:
         return None                                    # no glyph profile → don't touch
-    declared = collect_declared_fonts(
-        _scripts_text(Path(game_dir), decompiled_dir))
+    scripts_text = (_scripts_text(Path(game_dir), decompiled_dir)
+                    + "\n" + _archive_only_scripts_text(game_dir))
+    declared = collect_declared_fonts(scripts_text)
     if not declared:
         return None                                    # unknown text fonts → don't guess
-    game_fonts = gather_game_fonts(game_dir)
-    # confirmed-insufficient only (font_covers None = undeterminable → leave alone)
+    game_fonts = gather_game_fonts(game_dir)               # keyed by basename (file lookup)
+    # confirmed-insufficient only (font_covers None = undeterminable → leave alone).
+    # Look up file BYTES by basename, but keep the FULL declared path in the
+    # result — that path is what must become the redirect key (see
+    # collect_declared_fonts's docstring for why).
     insufficient = [f for f in declared
-                    if f in game_fonts and font_covers(game_fonts[f], lang) is False]
+                    if f.split("/")[-1] in game_fonts
+                    and font_covers(game_fonts[f.split("/")[-1]], lang) is False]
     if not insufficient:
         return None                                    # game already covers the language
     repl = choose_replacement(lang, game_fonts, bundled_dir=bundled_dir)
@@ -222,6 +411,25 @@ def apply_font_fix(game_dir: Path, output_dir: Path, tgt_lang: str, *,
                  f"couvrant '{lang}' (ex. Noto Sans CJK) dans resources/fonts/.")
         return None
     repl_name, repl_bytes = repl
+
+    # Match the replacement's rendered SIZE to the font players actually read
+    # most — gui.text_font (style say_dialogue). A size mismatch here is what
+    # overflows the dialogue box; badge/label text (name/button fonts) is
+    # short and fixed-size, far less prone to visibly breaking layout, so one
+    # shared, dialogue-matched replacement is the right tradeoff over shipping
+    # a separately-scaled copy per insufficient font.
+    primary = None
+    for m in _GUI_FONT_RE.finditer(scripts_text):
+        if m.group(1).lower() == "gui.text_font":
+            candidate = m.group(2).replace("\\", "/")
+            if candidate in insufficient:
+                primary = candidate
+            break
+    if primary is None:
+        primary = insufficient[0]
+    primary_bytes = game_fonts.get(primary.split("/")[-1])
+    if primary_bytes is not None:
+        repl_bytes = scale_replacement_to_match(primary_bytes, repl_bytes, lang=lang)
     tl_dir = Path(output_dir) / "game" / "tl" / lang
     (tl_dir / "fonts").mkdir(parents=True, exist_ok=True)
     (tl_dir / "fonts" / repl_name).write_bytes(repl_bytes)
