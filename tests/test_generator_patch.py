@@ -154,3 +154,37 @@ def test_shared_language_launcher_is_valid_and_auto_discovering():
     gen.finalize(out, "es")
     launchers = list((out / "game" / "tl").rglob("*language*.rpy"))
     assert len(launchers) == 1
+
+
+# --- loose+archive duplicate identifiers: "_1" twin block ------------------
+# Games shipped as "incremental episode patches" put every scripts/**/*.rpy
+# BOTH loose on disk AND inside an .rpa archive (loose wins at runtime). The
+# engine compiles/restructures the content twice and shifts every identifier
+# in the executed (loose) copy by a "_1" suffix — measured live on a real
+# user game (Ren'Py 7.4.10), where the bare identifier never bound and NO
+# dialogue translated anywhere in the game despite an otherwise-correct patch.
+
+def _dlg_risk(path, text, trans, rid, who=None):
+    return TranslationUnit(file_path=Path(path), line_number=1, original_text=text,
+                           translated_text=trans, unit_type=UnitType.DIALOGUE,
+                           character=who,
+                           metadata={"renpy_id": rid, "duplicate_identifier_risk": True})
+
+
+def test_duplicate_risk_unit_emits_bare_and_suffixed_twin_block():
+    units = [_dlg_risk("game/a.rpy", "Hi.", "Salut.", "start_11111111", who="e")]
+    text = (_gen(units) / "a.rpy").read_text(encoding="utf-8")
+    assert "translate fr start_11111111:" in text
+    assert "translate fr start_11111111_1:" in text
+    # both blocks carry the same translated content
+    assert text.count('e "Salut."') == 2
+    assert validate_patch(_gen(units)) == []
+
+
+def test_normal_unit_does_not_emit_a_twin_block():
+    """No regression: a unit WITHOUT the flag must emit only the bare id —
+    this is the overwhelming majority case and must stay untouched."""
+    units = [_dlg("game/a.rpy", "Hi.", "Salut.", "start_11111111", who="e")]
+    text = (_gen(units) / "a.rpy").read_text(encoding="utf-8")
+    assert "translate fr start_11111111:" in text
+    assert "start_11111111_1" not in text

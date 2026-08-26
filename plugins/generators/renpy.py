@@ -269,17 +269,28 @@ class RenPyGenerator:
 
                 lines = []
                 for diag_id in group_order:
-                    lines.append(f"translate {target_lang} {diag_id}:\n")
-                    for u in dialogue_groups[diag_id]:
-                        escaped_orig = escape_renpy_string(u.original_text)
-                        escaped_trans = escape_renpy_string(u.translated_text if u.translated_text is not None else u.original_text)
-                        if u.character:
-                            lines.append(f"    # {u.character} \"{escaped_orig}\"\n")
-                            lines.append(f"    {u.character} \"{escaped_trans}\"\n")
-                        else:
-                            lines.append(f"    # \"{escaped_orig}\"\n")
-                            lines.append(f"    \"{escaped_trans}\"\n")
-                    lines.append("\n")
+                    group = dialogue_groups[diag_id]
+                    # This id's source exists BOTH loose on disk AND inside an
+                    # .rpa archive: the engine compiles it twice and shifts the
+                    # identifier it actually binds to the executed copy by a
+                    # "_1" suffix (see core.engine._collect_renpy_jobs). Emit
+                    # BOTH the bare id and the "_1" twin so the translation
+                    # binds regardless of which one Ren'Py resolves to.
+                    duplicate_risk = any(u.metadata.get("duplicate_identifier_risk")
+                                          for u in group)
+                    ids_to_emit = (diag_id, f"{diag_id}_1") if duplicate_risk else (diag_id,)
+                    for emit_id in ids_to_emit:
+                        lines.append(f"translate {target_lang} {emit_id}:\n")
+                        for u in group:
+                            escaped_orig = escape_renpy_string(u.original_text)
+                            escaped_trans = escape_renpy_string(u.translated_text if u.translated_text is not None else u.original_text)
+                            if u.character:
+                                lines.append(f"    # {u.character} \"{escaped_orig}\"\n")
+                                lines.append(f"    {u.character} \"{escaped_trans}\"\n")
+                            else:
+                                lines.append(f"    # \"{escaped_orig}\"\n")
+                                lines.append(f"    \"{escaped_trans}\"\n")
+                        lines.append("\n")
 
                 with open(out_path, "w", encoding="utf-8") as f:
                     f.writelines(lines)

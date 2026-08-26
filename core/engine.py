@@ -31,18 +31,34 @@ def _collect_renpy_jobs(game_dir: Path, output_path: Path, log_cb, result):
     """
     Collect Ren'Py translation jobs from a resolved game/ directory.
 
-    Returns (jobs, temp_paths) where each job is (rel_path_str, kind, payload):
+    Returns (jobs, temp_paths, duplicate_risk_rels) where each job is
+    (rel_path_str, kind, payload):
       - kind "rpyc": payload = (rpyc_source, rpy_fallback_or_None)  [AST path, exact ids]
       - kind "rpy" : payload = path to a .rpy                       [legacy regex fallback]
 
     The compiled .rpyc is always preferred: it is the AST the engine actually
     runs and can desync from the .rpy text, so identifiers must come from it.
+
+    `duplicate_risk_rels` is the set of relative paths that exist BOTH loose on
+    disk AND inside an .rpa archive — some "incremental episode patch" VN
+    distributions ship every script both ways (loose wins at runtime; see
+    renpy/loader.py's walkdir, which skips nothing but simply lets a loose
+    file's path shadow the archive's). Ren'Py then compiles/restructures that
+    script's content TWICE (once per source), and its own identifier
+    collision-avoidance (renpy/translation/__init__.py: Restructurer.
+    unique_identifier/id_exists) shifts every identifier in the second-processed
+    copy — the one actually executed — by a "_1" suffix. Two loose forms (a
+    stray .rpy next to its own .rpyc in the SAME scan) are NOT this risk: the
+    engine treats those as one candidate for one path, picking the freshest,
+    never processing both. Only a loose-vs-archive split does.
     """
-    sources: Dict[str, Dict[str, Any]] = {}   # rel(.rpy) -> {"rpyc": ..., "rpy": ...}
+    sources: Dict[str, Dict[str, Any]] = {}   # rel(.rpy) -> {"rpyc": ..., "rpy": ..., "origins": {...}}
     temp_paths: List[Path] = []
 
-    def add(rel: str, kind: str, payload: Any) -> None:
-        sources.setdefault(rel, {}).setdefault(kind, payload)
+    def add(rel: str, origin: str, kind: str, payload: Any) -> None:
+        d = sources.setdefault(rel, {})
+        d.setdefault(kind, payload)
+        d.setdefault("origins", set()).add(origin)
 
     # macOS writes "._foo" AppleDouble sidecars (and .DS_Store) when a game is
     # copied to exFAT/FAT external drives. They are NOT game files — "._x.rpy"
@@ -64,9 +80,9 @@ def _collect_renpy_jobs(game_dir: Path, output_path: Path, log_cb, result):
                     continue
                 p = Path(root) / f
                 if f.endswith(".rpyc"):
-                    add(p.relative_to(game_dir).with_suffix(".rpy").as_posix(), "rpyc", p)
+                    add(p.relative_to(game_dir).with_suffix(".rpy").as_posix(), "loose", "rpyc", p)
                 elif f.endswith(".rpy"):
-                    add(p.relative_to(game_dir).as_posix(), "rpy", p)
+                    add(p.relative_to(game_dir).as_posix(), "loose", "rpy", p)
 
     # 2. Scripts packed inside .rpa archives (skip AppleDouble "._*.rpa" junk).
     rpa_files = [p for p in sorted(game_dir.rglob("*.rpa"))
@@ -83,7 +99,7 @@ def _collect_renpy_jobs(game_dir: Path, output_path: Path, log_cb, result):
                             continue
                         if fn.endswith(".rpyc"):
                             rel = _archive_rel(fn)[:-1]  # .rpyc -> .rpy
-                            add(rel, "rpyc", ar.read_file(fn))  # bytes
+                            add(rel, "archive", "rpyc", ar.read_file(fn))  # bytes
                         elif fn.endswith(".rpy"):
                             rel = _archive_rel(fn)
                             if rpy_temp is None:
@@ -93,7 +109,7 @@ def _collect_renpy_jobs(game_dir: Path, output_path: Path, log_cb, result):
                             dest = rpy_temp / rel
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.write_bytes(ar.read_file(fn))
-                            add(rel, "rpy", dest)
+                            add(rel, "archive", "rpy", dest)
             except Exception as e:
                 # Non-fatal: a single unreadable/custom-packed archive must NOT
                 # fail the whole run or skip finalize — record a warning and go on.
@@ -101,13 +117,17 @@ def _collect_renpy_jobs(game_dir: Path, output_path: Path, log_cb, result):
                 result.warnings.append(f"RPA archive skipped ({rpa.name}): {e}")
 
     jobs = []
+    duplicate_risk_rels: set = set()
     for rel in sorted(sources):
         d = sources[rel]
+        origins = d.get("origins", ())
+        if "loose" in origins and "archive" in origins:
+            duplicate_risk_rels.add(rel)
         if "rpyc" in d:
             jobs.append((rel, "rpyc", (d["rpyc"], d.get("rpy"))))
         elif "rpy" in d:
             jobs.append((rel, "rpy", d["rpy"]))
-    return jobs, temp_paths
+    return jobs, temp_paths, duplicate_risk_rels
 
 
 def _collect_renpy_glossary(jobs) -> Dict[str, str]:
@@ -273,6 +293,7 @@ class TranslationEngine:
         # For Ren'Py we prefer the compiled .rpyc (authoritative AST, exact ids).
         jobs = []
         temp_paths: List[Path] = []
+        duplicate_risk_rels: set = set()
         game_dir = None
         extractor_name = extractor.__class__.__name__
 
@@ -287,7 +308,7 @@ class TranslationEngine:
                 jobs.append((source_path.name, "plain", source_path))
         elif extractor_name == "RenPyExtractor":
             game_dir = extractor._resolve_game_dir(source_path)
-            jobs, temp_paths = _collect_renpy_jobs(game_dir, output_path, log_cb, result)
+            jobs, temp_paths, duplicate_risk_rels = _collect_renpy_jobs(game_dir, output_path, log_cb, result)
         else:
             for ext in ("*.txt", "*.md", "*.json"):
                 for p in sorted(source_path.rglob(ext)):
@@ -432,6 +453,15 @@ class TranslationEngine:
             except Exception as e:
                 result.errors.append(f"Extraction failed for {rel_path_str}: {e}")
                 break
+
+            # This source exists BOTH loose on disk AND inside an .rpa archive:
+            # Ren'Py compiles/restructures it twice and shifts every identifier
+            # in the copy it actually runs by "_1" (see _collect_renpy_jobs
+            # docstring). Flag units so the generator emits a "_1" twin block
+            # alongside the bare one — cheap, and a no-op if unused.
+            if rel_path_str in duplicate_risk_rels:
+                for u in file_units:
+                    u.metadata["duplicate_identifier_risk"] = True
 
             # DELTA: drop units the existing patch already covers (dialogue by id,
             # strings by source text; a changed source for a reused id is re-translated).

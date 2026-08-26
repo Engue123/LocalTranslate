@@ -51,7 +51,7 @@ def test_collect_jobs_skips_appledouble_and_dsstore(tmp_path):
     (game / "._archive_0.09.rpa").write_bytes(b"\x00\x05\x16\x07garbage")  # junk rpa
 
     res = EngineResult(output_dir=tmp_path / "out")
-    jobs, _ = _collect_renpy_jobs(game, tmp_path / "out", lambda *a: None, res)
+    jobs, _, _ = _collect_renpy_jobs(game, tmp_path / "out", lambda *a: None, res)
 
     rels = {j[0] for j in jobs}
     assert rels == {"script.rpy"}                       # only the real file
@@ -163,3 +163,99 @@ def test_validate_patch_ignores_appledouble(tmp_path):
     (tl / "._script.rpy").write_bytes(b"\x00\x05\x16\x07Mac sidecar, not UTF-8 \xff\xfe")
     (tl / ".DS_Store").write_bytes(b"\x00\x00Bud1\xff")
     assert validate_patch(tl, "fr") == []      # junk ignored -> structurally sound
+
+
+# -- loose+archive duplicate script: "_1" identifier twin --------------------
+# Games shipped as "incremental episode patches" put a script BOTH loose on
+# disk AND inside an .rpa archive (loose wins at runtime, per renpy/loader.py's
+# walkdir). Ren'Py then compiles/restructures the content twice and shifts
+# every identifier in the executed (loose) copy by a "_1" suffix — measured
+# live on a real user game (Ren'Py 7.4.10): the patch was byte-correct and the
+# selector worked, yet NOT ONE LINE translated anywhere in the game.
+
+def _make_rpa(archive_file: Path, rel: str, content: bytes) -> None:
+    """Write a minimal valid RPA-3.0 archive containing one file at `rel`."""
+    import pickle
+    import zlib
+
+    key = 0xDEADBEEF
+    header_len = len(f"RPA-3.0 {0:016x} {key:08x}\n".encode("utf-8"))
+    index_offset = header_len + len(content)
+    raw_index = {rel: [(header_len ^ key, len(content) ^ key, b"")]}
+    compressed_index = zlib.compress(pickle.dumps(raw_index, protocol=2))
+
+    with open(archive_file, "wb") as f:
+        f.write(f"RPA-3.0 {index_offset:016x} {key:08x}\n".encode("utf-8"))
+        f.write(content)
+        f.write(compressed_index)
+
+
+def test_collect_jobs_flags_loose_plus_archive_duplicate(tmp_path):
+    """The SAME relative path present both loose on disk and inside an .rpa
+    is exactly the pattern that triggers Ren'Py's own "_1" identifier shift."""
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "script.rpy").write_text('label start:\n    "Hi."\n', encoding="utf-8")
+    _make_rpa(game / "archive.rpa", "script.rpy", b'label start:\n    "Hi."\n')
+
+    res = EngineResult(output_dir=tmp_path / "out")
+    jobs, _, duplicate_risk_rels = _collect_renpy_jobs(
+        game, tmp_path / "out", lambda *a: None, res)
+
+    assert duplicate_risk_rels == {"script.rpy"}
+    assert {j[0] for j in jobs} == {"script.rpy"}    # still ONE job, not two
+
+
+def test_collect_jobs_does_not_flag_loose_source_plus_loose_compiled(tmp_path):
+    """A loose .rpy sitting next to its OWN loose .rpyc (same directory scan,
+    no archive involved) is NOT the duplicate-processing risk — Ren'Py treats
+    that pair as one candidate for one path and picks the freshest, it never
+    compiles both. Must NOT be flagged (no false positives -> no needless
+    doubling of an already-correct patch)."""
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "script.rpy").write_text('label start:\n    "Hi."\n', encoding="utf-8")
+    (game / "script.rpyc").write_bytes(b"not real bytecode, only presence matters here")
+
+    res = EngineResult(output_dir=tmp_path / "out")
+    _, _, duplicate_risk_rels = _collect_renpy_jobs(
+        game, tmp_path / "out", lambda *a: None, res)
+
+    assert duplicate_risk_rels == set()
+
+
+def test_collect_jobs_does_not_flag_archive_only_script(tmp_path):
+    """A script that exists ONLY inside an .rpa (the common case — most of a
+    game's content) must not be flagged either."""
+    game = tmp_path / "game"
+    game.mkdir()
+    _make_rpa(game / "archive.rpa", "script.rpy", b'label start:\n    "Hi."\n')
+
+    res = EngineResult(output_dir=tmp_path / "out")
+    _, _, duplicate_risk_rels = _collect_renpy_jobs(
+        game, tmp_path / "out", lambda *a: None, res)
+
+    assert duplicate_risk_rels == set()
+
+
+def test_engine_end_to_end_emits_twin_block_for_duplicated_script(tmp_path):
+    """Full run: a loose+archived duplicate script must produce a patch with
+    BOTH the bare id and its "_1" twin — this is the actual fix, verified the
+    same way the original bug was found (dialogue kept staying English despite
+    a technically-correct patch on a real BeingADIK-style distribution)."""
+    src = tmp_path / "src"
+    game = src / "game"
+    game.mkdir(parents=True)
+    (game / "script.rpy").write_text('label start:\n    e "Hi there."\n', encoding="utf-8")
+    _make_rpa(game / "archive.rpa", "script.rpy", b'label start:\n    e "Hi there."\n')
+
+    out = tmp_path / "out"
+    res = TranslationEngine(source_dir=src, output_dir=out, target_lang="fr",
+                            translator=MockTranslator()).run(
+        progress_callback=lambda p, m: None)
+    assert res.errors == []
+
+    text = (out / "game" / "tl" / "fr" / "script.rpy").read_text(encoding="utf-8")
+    ids = [line.split()[-1].rstrip(":") for line in text.splitlines()
+           if line.startswith("translate fr ")]
+    assert len(ids) == 2 and ids[1] == ids[0] + "_1"
