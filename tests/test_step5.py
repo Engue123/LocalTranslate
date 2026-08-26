@@ -395,9 +395,9 @@ def test_renpy_finalize_produces_language_button(tmp_path):
     assert launcher.exists(), "shared language selector must be generated"
     text = launcher.read_text(encoding="utf-8")
     assert "known_languages" in text          # auto-discovery
-    assert "lt_language_menu" in text          # the popup screen
-    assert "Language(_lt_l)" in text           # dynamic per-language action
-    assert "config.overlay_screens" in text    # the always-visible button
+    assert "lt_language_selector" in text      # the discreet code-chip stack
+    assert "Language(_lt_l)" in text           # dynamic per-language action, direct click
+    assert "config.start_interact_callbacks" in text  # the always-visible selector
     assert not (out / "game" / "tl" / "fr" / "zzz_localtranslate_language.rpy").exists()
     assert (out / "INSTALL_INSTRUCTIONS.md").exists()
 

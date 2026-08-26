@@ -126,11 +126,27 @@ def test_shared_language_launcher_is_valid_and_auto_discovering():
     text = launcher.read_text(encoding="utf-8")
     assert "renpy.known_languages()" in text          # auto-discovery, not hardcoded
     assert "renpy.get_screen" in text                  # shown only in menus (not gameplay)
-    # MUST be always_shown_screens: the engine SUPPRESSES overlay_screens on
-    # the main menu and in the game menu — the button would never display
-    # (found on a real user game; verified in 00gamemenu.rpy suppress_overlay).
-    assert "config.always_shown_screens.append" in text
-    assert text.count("screen lt_language_menu") == 1
+    # MUST be start_interact_callbacks + show_screen/hide_screen: overlay_screens
+    # is SUPPRESSED by the engine on the main menu and in the game menu on every
+    # Ren'Py version, and always_shown_screens doesn't exist before Ren'Py ~7.4.19
+    # (found on a real user game running 7.4.10; verified in 00gamemenu.rpy
+    # suppress_overlay and in that engine's own config.py).
+    assert "config.start_interact_callbacks.append" in text
+    assert "renpy.show_screen" in text
+    assert "renpy.hide_screen" in text
+    # _lt_on_menu() MUST check renpy.context()._menu (set by the engine's own
+    # _enter_menu() for BOTH main menu and game menu, regardless of screen
+    # names) — a screen-name allowlist alone misses games with a fully custom
+    # Preferences/Settings screen (found on a real user game: the button
+    # showed on the main menu but not in Settings, which isn't literally
+    # named "preferences" or "game_menu").
+    assert "renpy.context()._menu" in text
+    # Discreet UI: a single vertical stack of language-code chips (no modal
+    # popup, no "Language / Langue" button) — one screen, one click switches
+    # directly. "X" is the original/untranslated game.
+    assert text.count("screen lt_language_selector") == 1
+    assert "screen lt_language_menu" not in text
+    assert '"X"' in text
     # the validator (balanced quotes etc.) is happy with the launcher
     assert validate_patch(out / "game" / "tl") == []
 

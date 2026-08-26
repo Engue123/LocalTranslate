@@ -15,8 +15,9 @@ LANG_NAMES = {
 # Universal, self-contained Ren'Py language selector. ONE shared file (not per
 # language): it auto-discovers every installed translation via
 # renpy.known_languages(), so each language you add appears automatically. A
-# clearly visible "Language" button (overlay, top-right, menus + in-game) opens a
-# centered popup listing Original + every language. It edits no original file.
+# discreet stack of language-code chips sits along the right edge of the
+# screen — no button, no modal popup, one click switches directly. Edits no
+# original file.
 # NOTE: this text is written verbatim (it contains Python braces) — never .format() it.
 LANGUAGE_LAUNCHER = '''\
 # LocalTranslate — universal in-game language selector (auto-generated, shared).
@@ -24,28 +25,21 @@ LANGUAGE_LAUNCHER = '''\
 # translations via renpy.known_languages(), so adding more language patches later
 # makes them appear here automatically — nothing to regenerate. Edits no original file.
 #
-# For the player: a "Language" button appears ONLY on the main menu and the
-# Preferences screen (never over in-game UI like phone / inventory). It opens a
-# popup listing "Original" + every installed language. Pick one. Done.
+# For the player: a small column of 2-letter language codes (e.g. "FR") sits
+# along the right edge, vertically centered, ONLY on the main menu and the
+# Preferences screen (never over in-game UI like phone / inventory). "X" is
+# the original, untranslated game. Click a code — it switches immediately,
+# no popup to open or close.
 
 init -1 python:
-    # Pretty display names; unknown codes fall back to a capitalized form.
-    _lt_lang_names = {
-        "fr": "Fran\\u00e7ais", "en": "English", "es": "Espa\\u00f1ol",
-        "it": "Italiano", "de": "Deutsch", "pt": "Portugu\\u00eas",
-        "ru": "\\u0420\\u0443\\u0441\\u0441\\u043a\\u0438\\u0439",
-        "ja": "\\u65e5\\u672c\\u8a9e", "zh": "\\u4e2d\\u6587",
-        "ko": "\\ud55c\\uad6d\\uc5b4", "tr": "T\\u00fcrk\\u00e7e",
-        "pl": "Polski", "nl": "Nederlands", "cs": "\\u010ce\\u0161tina",
-        "hu": "Magyar", "uk": "\\u0423\\u043a\\u0440\\u0430\\u0457\\u043d\\u0441\\u044c\\u043a\\u0430",
-        "ar": "\\u0627\\u0644\\u0639\\u0631\\u0628\\u064a\\u0629",
-        "ca": "Catal\\u00e0", "nb": "Norsk",
-    }
-
-    def _lt_label(lang):
+    def _lt_code(lang):
+        # "X" for the original game; otherwise the first two letters of the
+        # language code, uppercased ("fr" -> "FR"). Deliberately no per-language
+        # name lookup table: the code IS the label, one less thing to maintain
+        # or get wrong for a language we didn't anticipate.
         if not lang:
-            return "Original"
-        return _lt_lang_names.get(lang, lang.replace("_", " ").capitalize())
+            return "X"
+        return lang[:2].upper()
 
     def _lt_languages():
         try:
@@ -53,13 +47,28 @@ init -1 python:
         except Exception:
             langs = []
         # A stray tl/None folder (tooling accident) must not appear as a language.
-        return [None] + [l for l in langs if l and l != "None"]
+        # Original ("X") is listed LAST, after every real translation.
+        return [l for l in langs if l and l != "None"] + [None]
 
     def _lt_on_menu():
         # Show the button ONLY in front-end menus (main menu / preferences /
         # the in-game menu container), never during gameplay — so it can't
-        # cover phone/inventory/etc. Several names are checked for robustness
-        # across games that rename their preferences screen.
+        # cover phone/inventory/etc.
+        #
+        # PRIMARY signal: renpy.context()._menu. The engine's own _enter_menu()
+        # (00gamemenu.rpy) sets this True for BOTH the main menu and the game
+        # menu, unconditionally — regardless of what a game names its own
+        # screens. This is what makes the button show even on games that ship
+        # a fully custom Preferences/Settings screen (not literally named
+        # "preferences" or "game_menu").
+        try:
+            if renpy.context()._menu:
+                return True
+        except Exception:
+            pass
+        # FALLBACK for engines/contexts where _menu isn't reliably set: check
+        # well-known screen names directly. Never removes coverage — only adds
+        # a second path to the same answer.
         try:
             for _s in ("main_menu", "preferences", "game_menu"):
                 if renpy.get_screen(_s):
@@ -68,54 +77,47 @@ init -1 python:
             pass
         return False
 
-screen lt_language_menu():
-    modal True
-    zorder 32767
-    add Solid("#000000c8")
-    frame:
-        align (0.5, 0.5)
-        padding (50, 38)
-        background "#15171cf2"
-        vbox:
-            spacing 12
-            xalign 0.5
-            text "Language / Langue" xalign 0.5 size 30 color "#ffffff"
-            null height 10
-            for _lt_l in _lt_languages():
-                textbutton _lt_label(_lt_l):
-                    xalign 0.5
-                    text_size 22
-                    action [Hide("lt_language_menu"), Language(_lt_l)]
-            null height 10
-            textbutton "Close":
-                xalign 0.5
-                text_size 18
-                action Hide("lt_language_menu")
-
-screen lt_language_button():
+screen lt_language_selector():
     zorder 1000
-    # Only on the main menu and the Preferences screen — never over in-game UI.
-    if _lt_on_menu():
-        frame:
-            align (0.5, 0.972)
-            padding (14, 8)
-            background "#000000b0"
-            textbutton "Language / Langue":
-                text_size 16
-                text_color "#ffffff"
-                action Show("lt_language_menu")
+    vbox:
+        align (1.0, 0.5)
+        xoffset -6
+        spacing 6
+        for _lt_l in _lt_languages():
+            textbutton _lt_code(_lt_l):
+                xysize (26, 26)
+                text_xalign 0.5
+                text_yalign 0.5
+                text_font "DejaVuSans.ttf"
+                text_size 11
+                text_color "#f2f0eae0"
+                text_selected_color "#14161c"
+                background "#0b0d1180"
+                selected_background "#f2f0eaee"
+                action Language(_lt_l)
 
 init 999 python:
-    # NOT config.overlay_screens: the engine SUPPRESSES overlays on the main
-    # menu and inside the game menu (00gamemenu.rpy: suppress_overlay = True)
-    # — exactly the two places this button must live. always_shown_screens is
-    # displayed unconditionally every interaction (same mechanism as Ren'Py's
-    # own console trace screen); _lt_on_menu() then gates it to those menus.
-    if hasattr(config, "always_shown_screens"):
-        if "lt_language_button" not in config.always_shown_screens:
-            config.always_shown_screens.append("lt_language_button")
-    elif "lt_language_button" not in config.overlay_screens:
-        config.overlay_screens.append("lt_language_button")
+    # NEITHER config.overlay_screens NOR config.always_shown_screens works
+    # here: overlay_screens is unconditionally SUPPRESSED by the engine while
+    # in the main menu and the game menu (00gamemenu.rpy: store.suppress_overlay
+    # = True on entry — the exact two places this button must live), and
+    # always_shown_screens only exists from Ren'Py ~7.4.19/7.5 onward (absent
+    # in older-but-still-common builds like 7.4.10, where the button would
+    # silently never appear). config.start_interact_callbacks fires on EVERY
+    # interaction regardless of suppress_overlay, so we drive the screen
+    # ourselves via show_screen/hide_screen (the normal "screens" layer,
+    # untouched by overlay suppression) — identical behavior on every Ren'Py
+    # version.
+    def _lt_sync_button():
+        shown = renpy.get_screen("lt_language_selector")
+        if _lt_on_menu():
+            if not shown:
+                renpy.show_screen("lt_language_selector")
+        elif shown:
+            renpy.hide_screen("lt_language_selector")
+
+    if _lt_sync_button not in config.start_interact_callbacks:
+        config.start_interact_callbacks.append(_lt_sync_button)
 '''
 
 def escape_renpy_string(text: str) -> str:
